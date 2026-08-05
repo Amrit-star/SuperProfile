@@ -1,0 +1,249 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Tenancy & Auth
+// ---------------------------------------------------------------------------
+
+model Workspace {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now())
+
+  members       WorkspaceMember[]
+  contacts      Contact[]
+  conversations Conversation[]
+  kbCategories  KbCategory[]
+  kbArticles    KbArticle[]
+  cannedResponses CannedResponse[]
+  customDomains CustomDomain[]
+  inboundAddress String? @unique // Postmark inbound hash address routed to this workspace
+
+  @@map("workspaces")
+}
+
+enum MemberRole {
+  ADMIN
+  AGENT
+}
+
+enum MemberStatus {
+  INVITED
+  ACTIVE
+}
+
+model WorkspaceMember {
+  id          String       @id @default(cuid())
+  workspaceId String
+  workspace   Workspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  userId      String? // Supabase auth.users.id once the invite is accepted
+  email       String
+  name        String?
+  role        MemberRole   @default(AGENT)
+  status      MemberStatus @default(INVITED)
+  inviteToken String?      @unique
+  createdAt   DateTime     @default(now())
+
+  assignedConversations Conversation[] @relation("AssignedAgent")
+
+  @@unique([workspaceId, email])
+  @@index([workspaceId])
+  @@map("workspace_members")
+}
+
+// ---------------------------------------------------------------------------
+// Contacts (end-users / customers)
+// ---------------------------------------------------------------------------
+
+model Contact {
+  id          String    @id @default(cuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  // Cookie-issued visitor id, stable across visits — unique per workspace,
+  // NOT globally. A browser that chats with two different companies' widgets
+  // presents the same wv_id cookie to both (the cookie is scoped to our
+  // domain, not theirs); it must resolve to two separate Contact rows, one
+  // per workspace, never the same row reused across tenants.
+  anonId      String
+  email       String?
+  name        String?
+  firstSeenAt DateTime  @default(now())
+  lastSeenAt  DateTime  @default(now())
+
+  conversations Conversation[]
+
+  @@unique([workspaceId, anonId])
+  @@map("contacts")
+}
+
+// ---------------------------------------------------------------------------
+// Conversations & Messages (shared spine for chat + email)
+// ---------------------------------------------------------------------------
+
+enum ConversationChannel {
+  CHAT
+  EMAIL
+}
+
+enum ConversationStatus {
+  OPEN
+  SNOOZED
+  RESOLVED
+}
+
+model Conversation {
+  id          String              @id @default(cuid())
+  workspaceId String
+  workspace   Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  channel     ConversationChannel
+  subject     String?
+  status      ConversationStatus  @default(OPEN)
+  snoozedUntil DateTime?
+
+  contactId  String
+  contact    Contact          @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  assigneeId String?
+  assignee   WorkspaceMember? @relation("AssignedAgent", fields: [assigneeId], references: [id])
+
+  visitorLastReadAt DateTime?
+  agentLastReadAt   DateTime?
+
+  // email threading correlation
+  emailReplyToken String? @unique // used in Reply-To address, e.g. reply+<token>@inbound...
+
+  // AI summary (incremental)
+  aiSummary            String?
+  aiSummaryUpdatedAt   DateTime?
+  aiSummarySourceCount Int       @default(0) // message count the summary was generated from
+
+  createdAt    DateTime @default(now())
+  lastMessageAt DateTime @default(now())
+
+  messages Message[]
+
+  @@index([workspaceId, status])
+  @@index([workspaceId, assigneeId])
+  @@map("conversations")
+}
+
+enum SenderType {
+  CONTACT
+  AGENT
+  SYSTEM
+}
+
+model Message {
+  id             String       @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sequence       BigInt       @default(autoincrement())
+  senderType     SenderType
+  senderId       String? // WorkspaceMember.id when senderType=AGENT
+  body           String
+  bodyHtml       String?
+
+  // email engineering
+  emailMessageId  String? @unique // Message-ID we generated on outbound, or inbound's Message-ID
+  emailInReplyTo  String? // inbound's In-Reply-To header, for audit/debug
+
+  createdAt DateTime @default(now())
+
+  @@index([conversationId, sequence])
+  @@map("messages")
+}
+
+// ---------------------------------------------------------------------------
+// Knowledge Base
+// ---------------------------------------------------------------------------
+
+model KbCategory {
+  id          String    @id @default(cuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  name        String
+  slug        String
+  position    Int       @default(0)
+
+  articles KbArticle[]
+
+  @@unique([workspaceId, slug])
+  @@map("kb_categories")
+}
+
+enum ArticleStatus {
+  DRAFT
+  PUBLISHED
+}
+
+model KbArticle {
+  id          String        @id @default(cuid())
+  workspaceId String
+  workspace   Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  categoryId  String?
+  category    KbCategory?   @relation(fields: [categoryId], references: [id])
+  title       String
+  slug        String
+  bodyHtml    String
+  // Plain-text derivation of bodyHtml, computed at save time — used for
+  // search matching and list/search-result excerpts so we're not searching
+  // (or truncating mid-tag) raw HTML. See src/lib/kb.ts's htmlToText.
+  bodyText    String        @default("")
+  status      ArticleStatus @default(DRAFT)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  @@unique([workspaceId, slug])
+  @@index([workspaceId, status])
+  @@map("kb_articles")
+}
+
+// ---------------------------------------------------------------------------
+// Custom Domains
+// ---------------------------------------------------------------------------
+
+enum DomainVerificationStatus {
+  PENDING
+  VERIFIED
+  FAILED
+}
+
+model CustomDomain {
+  id                 String                   @id @default(cuid())
+  workspaceId        String
+  workspace          Workspace                @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  domain             String                   @unique
+  vercelDomainId     String?
+  verificationStatus DomainVerificationStatus @default(PENDING)
+  createdAt          DateTime                 @default(now())
+
+  @@index([workspaceId])
+  @@map("custom_domains")
+}
+
+// ---------------------------------------------------------------------------
+// Stretch: Canned Responses
+// ---------------------------------------------------------------------------
+
+model CannedResponse {
+  id          String    @id @default(cuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  title       String
+  body        String
+  tags        String[]
+  createdAt   DateTime  @default(now())
+
+  @@index([workspaceId])
+  @@map("canned_responses")
+}
